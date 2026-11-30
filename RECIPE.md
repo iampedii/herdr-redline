@@ -136,6 +136,7 @@ Code review inside Herdr. `cmd-shift-f` opens a panel of the repo's open GitLab 
 
 - **Inside a `v_virtual_list`, an `on_click` on a row throws**, and the list draws nothing. Use the list's `on_item_click(key)`. Track shift with `on_modifiers_changed` on the root.
 - **A `cx` kept across an `await` is stale.** Callbacks that run after a network write must take the spawned task's `cx`. Otherwise a successful write reports "failed", and people retry and duplicate.
+- **The findings panel has one scroll owner.** Keep its 300px height on a plain outer container, put the list inside a bounded scroll area, keep finding rows `flex_none()`, and use `TextView.markdown(...).scrollable(false)` so long bodies don't consume the list's height or wheel input.
 - **`h_flex` centres children vertically.** A column inside it needs `h_full()` or it collapses.
 - **Diff parsing:** file headers (`---`, `+++`, `index`) only appear before a file's first `@@`. Inside a hunk, a removed line `-- comment` reads as `--- comment`. Skipping it shifts every following line number.
 - **SSH remotes can use `~/.ssh/config` aliases** (`git@gh-work:owner/repo`).

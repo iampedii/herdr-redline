@@ -1,5 +1,5 @@
 import { div } from "gpui-kit";
-import { v_flex, h_flex, TextareaState, Textarea, TextView, Scrollbar, v_virtual_list, Popover } from "gpui-base";
+import { v_flex, h_flex, TextareaState, Textarea, TextView, Scrollbar, ScrollHandle, v_virtual_list, Popover } from "gpui-base";
 import { exec, agents, theme, settings, props, hc, shared, setShared, readTextFile, run } from "herdr";
 import { READ, git, gitError, diffRows, numstat, msg } from "./lib.js";
 import * as host from "./hosting.js";
@@ -33,6 +33,7 @@ export class Review {
     this.event = "COMMENT";
     this.full = false;          // whole file instead of hunks
     this.findings = [];         // the council's, from props.findings
+    this.findingsScroll = ScrollHandle.new();
     this.showFindings = false;
     this.replyTo = null; this.editing = null; this.fromFinding = null;
     this.box = TextareaState.new({ placeholder: "Comment, or a question for the agent…", rows: 3 });
@@ -580,14 +581,18 @@ export class Review {
   findingsPanel(t) {
     const list = [...this.findings].sort((a, b) => Number(Boolean(this.findingState(a))) - Number(Boolean(this.findingState(b))));
     const sev = { blocker: t.ansi1, major: t.blocked, minor: t.muted, nit: t.dim };
-    return v_flex().id("rv-findings").flex_none().max_h(300).overflow_y_scrollbar().border_t(1).border_color(t.border).bg(t.surface)
-      .child(h_flex().px(12).py(6).gap(8).items_center()
+    // Keep sizing on a plain container: the scrollbar wrapper otherwise loses it.
+    // Rows keep their natural height; only this list scrolls, not each Markdown body.
+    return v_flex().id("rv-findings").flex_none().h(300).min_h(0).border_t(1).border_color(t.border).bg(t.surface)
+      .child(h_flex().flex_none().px(12).py(6).gap(8).items_center()
         .child(div().flex_1().text_size(11.5).font_semibold().text_color(t.ansi5).child(`✦ Council findings · ${this.openFindings().length} open of ${this.findings.length}`))
         .child(div().id("rv-findings-x").text_size(11).text_color(t.dim).cursor_pointer().on_click((_e, cx) => { this.showFindings = false; cx.notify(); }).child("Hide")))
       .when(Boolean(this.findingsError), (e) => e.child(div().px(12).pb(4).text_size(11).text_color(t.ansi1).child(this.findingsError)))
-      .children(list.map((f, i) => {
+      .child(div().flex_1().min_h(0).relative()
+        .child(v_flex().id("rv-findings-list").absolute().inset_0().overflow_y_scroll().track_scroll(this.findingsScroll)
+          .children(list.map((f, i) => {
         const state = this.findingState(f);
-        return v_flex().px(12).py(6).gap(3).border_t(1).border_color(t.border).when(Boolean(state), (e) => e.opacity(0.5))
+        return v_flex().flex_none().w_full().min_w(0).px(12).py(6).gap(3).border_t(1).border_color(t.border).when(Boolean(state), (e) => e.opacity(0.5))
           .child(h_flex().gap(8).items_center().text_size(11)
             .when(Boolean(f.severity), (e) => e.child(div().px(5).rounded(4).border_1().border_color(sev[f.severity] ?? t.border).text_color(sev[f.severity] ?? t.muted).child(f.severity)))
             .child(div().id(`rv-fi-loc-${i}`).flex_1().min_w(0).truncate().text_color(t.accent).cursor_pointer().on_click((_e, cx) => this.openFinding(f, cx))
@@ -597,8 +602,9 @@ export class Review {
               .child(this.button(t, `rv-fi-open-${i}`, "Open", (cx) => this.openFinding(f, cx), { tooltip: "Go to the line with this text in the box, to edit first" }))
               .child(this.button(t, `rv-fi-acc-${i}`, "Accept", (cx) => this.acceptFinding(f, cx), { primary: true, disabled: Boolean(this.busy) || !this.r.number, tooltip: "Add as a pending review comment" }))
               .child(this.button(t, `rv-fi-drop-${i}`, "Drop", (cx) => { this.setFindingState(f, "dropped"); cx.notify(); }))))
-          .child(div().text_size(11.5).child(TextView.markdown(`rv-fi-${findingId(f)}`, f.body)));
-      }));
+          .child(div().w_full().text_size(11.5).child(TextView.markdown(`rv-fi-${findingId(f)}`, f.body).scrollable(false)));
+      })))
+        .child(Scrollbar.vertical("rv-findings-list").absolute().inset_0()));
   }
 
   // Under the diff while lines are selected: what's already said there, then the comment box.
