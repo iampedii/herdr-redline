@@ -53,7 +53,8 @@ Code review inside Herdr. `cmd-shift-f` opens a panel of the repo's open GitLab 
   - "✦ AI n" and **Run council**;
   - **Update**, shown only when the worktree is behind the request;
   - **Finish**, and **Close** with an `ansi1` border.
-- **Files column, 240px:** file names with `●n` pending comments, `◆n` threads, and +/−.
+- **Files column, 280px:** List/Tree toggle; the tree has collapsible folders with changed-file counts and +/− totals. List mode shows full paths with `●n` pending comments and `◆n` threads; those counts stay on the full request diff.
+- **Commit selector, 36px bar:** All commits by default, then the branch's commits oldest first. A single commit shows its diff against its first parent without checking out a different commit. It supports Ask AI; inline posting uses All commits. Opening or accepting a council finding switches back automatically.
 - **Diff:**
   - a 28px file header with a **Full file** toggle;
   - 20px monospace rows:
@@ -90,6 +91,7 @@ Code review inside Herdr. `cmd-shift-f` opens a panel of the repo's open GitLab 
   - **Start a review / Add review comment** creates a pending comment: a GitLab draft note on the server, or kept locally for GitHub.
 - **Submit review** offers Comment, Approve and (GitHub) Request changes, with a summary. It is refused, with the reason shown, when there's nothing to submit, when Request changes has no summary, or when a GitHub pending comment was written on an older head.
 - **Comments are only allowed** when the worktree's HEAD equals the request's head. Otherwise **Update** appears: it fetches and fast-forwards, and explains when the request was rebased or force-pushed.
+- The browsed commit is separate from the worktree HEAD used by the stale-comment guard. Historical commit views hide current-request line markers and block new positioned comments; existing pending reviews keep their original anchors and can still be submitted. If a rebase removes the selected commit, show All commits again.
 - **Polling:**
   - The pane runs `git rev-parse` and `git status` every 5s and redraws only when something changed. Uncommitted edits only update a counter; they don't reload the diff or clear the selection.
   - It checks the request every 60s for new pushes and pipeline state.
@@ -114,6 +116,7 @@ Code review inside Herdr. `cmd-shift-f` opens a panel of the repo's open GitLab 
   - `panels.js`: Overview and Pipeline tabs.
   - `hosting.js`: every GitLab/GitHub call.
   - `lib.js`: git, checkout, diff/numstat parsing.
+  - `navigation.js`: directory-tree rows and review commit history.
   - `highlight.js`: a line tokenizer.
   - `logo.js`: the block logo. `logo.ans` is the same logo for a terminal (`cat` it).
 - **Pane props:** `{ provider, host, repo, on, folder, branch, target, number, title, url, tab, upstream: { fetch, ref }, findings }`.

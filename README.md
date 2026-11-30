@@ -62,6 +62,8 @@ Redline checks the branch out in **its own git worktree**, under `~/.herdr/workt
 - **Reply** to and **resolve** existing threads right on the line, and **edit** your pending comments before they go out.
 - **Submit review** posts everything at once, as a comment or an approval. GitHub also offers *request changes*.
 - **Full file** shows the whole file around the changes. The diff is **syntax-highlighted**.
+- **List / Tree** switches the changed files into collapsible folders with file and line-change totals.
+- **All commits** lets you pick one commit to read its files and hunks, oldest first. Single-commit views support **Ask AI**; switch back to **All commits** to post inline comments. Opening or accepting a council finding returns to the full diff automatically, and pending reviews stay intact.
 - If the author pushes while you're reviewing, an **Update** button appears. Comments are never anchored to stale lines.
 
 ### 4. Let the council weigh in
@@ -150,6 +152,7 @@ Redline is a Herdr mod written in gpui-kit JavaScript.
 | `diff.js` | The review pane. |
 | `hosting.js` | Every GitLab and GitHub call, through `glab api` / `gh`. |
 | `lib.js` | git, the worktree checkout and diff parsing. |
+| `navigation.js` | The file tree and review commit history. |
 | `highlight.js` | The line highlighter. |
 
 Pending GitLab comments are real draft notes on the server, so they also show as pending on the website. GitHub's are kept locally until you submit, then sent as one review.
@@ -164,3 +167,10 @@ Redline is young. Things to know:
 - The requests list shows up to 50 open requests.
 
 Issues and pull requests are welcome.
+
+Run the navigation and comment-safety regression tests with:
+
+```sh
+node --experimental-vm-modules --test tests/review-navigation.test.mjs
+herdr-app check mods/redline
+```

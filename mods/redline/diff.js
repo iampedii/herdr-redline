@@ -6,6 +6,7 @@ import * as host from "./hosting.js";
 import { tokens, langOf } from "./highlight.js";
 import { JOB_LOOK } from "./panels.js";
 import { councilTask } from "./launcher.js";
+import { fileTree, reviewCommits } from "./navigation.js";
 
 const ROW = 20;
 const ago = (t) => {
@@ -32,6 +33,9 @@ export class Review {
     this.threads = []; this.drafts = []; this.reviewing = false;
     this.event = "COMMENT";
     this.full = false;          // whole file instead of hunks
+    this.fileMode = shared("redline.fileMode") === "tree" ? "tree" : "list";
+    this.collapsed = new Set();
+    this.commits = []; this.commit = null; this.scopeSequence = 0;
     this.findings = [];         // the council's, from props.findings
     this.findingsScroll = ScrollHandle.new();
     this.showFindings = false;
@@ -56,7 +60,7 @@ export class Review {
   // Polled every few seconds: redraws only when something changed. Uncommitted edits (the
   // agent at work) only update the count; the diff, and the lines you selected, stay.
   refresh(cx, force) {
-    if (this.loading) return;
+    if (this.loading) { this.refreshAgain ||= force; return; }
     this.loading = true;
     cx.spawn(async (cx) => {
       let changed = false;
@@ -78,20 +82,59 @@ export class Review {
         if (dirty !== this.dirty) { this.dirty = dirty; changed = true; }
         if (!force && head === this.head && base === this.base) return;
         changed = true;
-        this.head = head; this.base = base;
-        const stat = await this.git(["diff", "--numstat", "-z", "-M", base, head]);
-        if (!stat.ok) throw new Error(stat.err);
-        this.files = numstat(stat.out);
-        if (!this.files.some((f) => f.path === this.open)) this.open = this.files[0]?.path ?? null;
+        const commits = await reviewCommits((args) => this.git(args), base, head);
+        this.head = head; this.base = base; this.commits = commits;
+        if (this.commit && !commits.some((c) => c.sha === this.commit)) this.note = "The selected commit left this branch. Showing All commits.";
+        await this.showCommit(this.commit);
         this.error = null;
-        if (this.open) await this.load(this.open);
       } catch (e) {
         if (msg(e) !== this.error) { this.error = msg(e); changed = true; }
       } finally {
         this.loading = false;
         if (changed) cx.notify();
+        if (this.refreshAgain) { this.refreshAgain = false; this.refresh(cx, true); }
       }
     });
+  }
+
+  // The worktree head/base stay separate from the commit being browsed: the
+  // stale-comment guard must always compare the worktree with the request head.
+  async showCommit(sha) {
+    const commit = this.commits.find((c) => c.sha === sha);
+    const base = commit?.parent || this.base, head = commit?.sha || this.head;
+    if (!base || !head) return false;
+    const sequence = ++this.scopeSequence;
+    this.commit = commit?.sha ?? null;
+    this.scopeLoading = true; this.sel = null; this.rows = []; this.files = [];
+    this.replyTo = null; this.editing = null; this.fromFinding = null;
+    try {
+      const stat = await this.git(["diff", "--numstat", "-z", "-M", base, head, "--"]);
+      if (sequence !== this.scopeSequence) return false;
+      if (!stat.ok) throw new Error(stat.err);
+      this.diffBase = base; this.diffHead = head;
+      this.files = numstat(stat.out);
+      if (!this.files.some((f) => f.path === this.open)) this.open = this.files[0]?.path ?? null;
+      if (this.open) { this.expandPath(this.open); await this.load(this.open); }
+      return sequence === this.scopeSequence;
+    } finally {
+      if (sequence === this.scopeSequence) this.scopeLoading = false;
+    }
+  }
+
+  chooseCommit(sha, cx) {
+    if (this.busy || this.loading || (sha && !this.commits.some((c) => c.sha === sha))) return;
+    this.commitMenu = false;
+    cx.spawn(async (cx) => {
+      try { if (await this.showCommit(sha)) this.error = null; }
+      catch (e) { this.error = msg(e); }
+      cx.notify();
+    });
+    cx.notify();
+  }
+
+  expandPath(path) {
+    const parts = path.split("/");
+    for (let i = 1; i < parts.length; i++) this.collapsed.delete(parts.slice(0, i).join("/"));
   }
 
   // The request's commits, comments and pending review comments.
@@ -153,6 +196,8 @@ export class Review {
   acceptFinding(f, cx) {
     if (this.blocked()) { this.note = this.blocked(); cx.notify(); return; }
     this.act("Accept finding", async () => {
+      if (this.commit && !(await this.showCommit(null))) throw new Error("The diff changed: try accepting this finding again.");
+      if (this.scopeLoading || this.blocked()) throw new Error(this.blocked() || "Wait for the diff to finish loading.");
       const a = await this.anchorFor(f);
       if (!a) throw new Error(`${f.path}:${f.line} isn't a line of the diff: Open it and pick the line.`);
       const d = await host.addDraft(this.repo, this.r.number, this.refs, a, f.body);
@@ -164,10 +209,17 @@ export class Review {
   // Jumps to the finding's line with its text in the box, to edit before adding it.
   openFinding(f, cx) {
     cx.spawn(async (cx) => {
-      if (this.open !== f.path) { this.open = f.path; this.rows = []; this.sel = null; await this.load(f.path); }
-      const i = this.rows.findIndex((x) => (f.side === "old" ? x.kind !== "+" && x.old === f.line : x.kind !== "-" && x.new === f.line));
-      if (i >= 0) { this.sel = { from: i, to: i }; this.box.set_value(f.body); this.fromFinding = f; this.replyTo = null; this.editing = null; this.box.focus(); }
-      else this.note = `${f.path}:${f.line} isn't in this diff.`;
+      try {
+        if (this.commit && !(await this.showCommit(null))) return;
+        if (this.scopeLoading) return;
+        const sequence = this.scopeSequence;
+        this.expandPath(f.path);
+        if (this.open !== f.path) { this.open = f.path; this.rows = []; this.sel = null; await this.load(f.path); }
+        if (this.commit || sequence !== this.scopeSequence) return;
+        const i = this.rows.findIndex((x) => (f.side === "old" ? x.kind !== "+" && x.old === f.line : x.kind !== "-" && x.new === f.line));
+        if (i >= 0) { this.sel = { from: i, to: i }; this.box.set_value(f.body); this.fromFinding = f; this.replyTo = null; this.editing = null; this.box.focus(); }
+        else this.note = `${f.path}:${f.line} isn't in this diff.`;
+      } catch (e) { this.note = msg(e); }
       cx.notify();
     });
   }
@@ -231,14 +283,17 @@ export class Review {
     // Three lines of context, as GitLab and GitHub show: a comment can only go on a line they show.
     const f = this.file(path);
     const paths = f?.oldPath ? [f.oldPath, path] : [path];
-    const diff = (u) => this.git(["diff", "--no-ext-diff", "--no-color", "-M", `-U${u}`, this.base, this.head, "--", ...paths]);
+    const base = this.diffBase, head = this.diffHead, sequence = this.scopeSequence;
+    const diff = (u) => this.git(["diff", "--no-ext-diff", "--no-color", "-M", `-U${u}`, base, head, "--", ...paths]);
     const r = await diff(this.full ? 1000000 : 3);
-    if (this.open !== path) return;
+    if (this.open !== path || sequence !== this.scopeSequence) return;
     const rows = r.ok ? diffRows(r.out) : [];
     // In the full file, only lines GitLab/GitHub show (3 lines around a change) take comments on
     // GitHub; GitLab takes any line.
     this.commentable = null;
-    if (this.full && r.ok) this.commentable = new Set(diffRows((await diff(3)).out).flatMap((x) => (x.kind === "@" ? [] : keysOf(x))));
+    const context = this.full && r.ok ? await diff(3) : null;
+    if (this.open !== path || sequence !== this.scopeSequence) return;
+    if (context) this.commentable = new Set(diffRows(context.out).flatMap((x) => (x.kind === "@" ? [] : keysOf(x))));
     this.rows = rows.length ? rows.slice(0, 5000) : [{ kind: "@", text: r.ok ? "No text diff (binary or mode change)" : r.err }];
     this.width = Math.max(300, ...this.rows.map((x) => Math.min(x.text.length, 400) * 7 + 110));
     this.sel = null;
@@ -253,6 +308,7 @@ export class Review {
   // Comments and pending comments on this file, by line key.
   marks() {
     const m = new Map();
+    if (this.commit || this.scopeLoading) return m;
     const add = (k, what) => { const v = m.get(k) ?? { threads: 0, drafts: 0, findings: 0 }; v[what]++; m.set(k, v); };
     for (const t of this.threads) if (t.path === this.open && t.line != null) add(`${t.side}:${t.line}`, "threads");
     for (const d of this.drafts) if (d.anchor.path === this.open) add(anchorKey(d.anchor), "drafts");
@@ -299,6 +355,8 @@ export class Review {
 
   // Why the selected line can't take a comment, or null.
   lineBlocked() {
+    if (this.scopeLoading) return "Loading the diff…";
+    if (this.commit) return "Switch to All commits to comment on the request's diff.";
     const b = this.blocked();
     if (b) return b;
     const a = this.anchor();
@@ -452,7 +510,7 @@ export class Review {
     const body = this.rows.slice(this.sel.from, this.sel.to + 1).map((x) => `${x.kind}${x.text}`).join("\n");
     const what = this.r.number ? `request ${this.mark}${this.r.number} (${this.r.title})` : `branch ${this.r.branch}`;
     const q = this.box.value().trim() || "Explain this change and point out any problems.";
-    const text = `Reviewing ${what}, ${this.r.branch} → ${this.r.target}. About ${this.where()} (diff, - removed / + added):\n\`\`\`diff\n${body}\n\`\`\`\n${q}`;
+    const text = `Reviewing ${what}, ${this.r.branch} → ${this.r.target}${this.commit ? `, commit ${this.commit}` : ""}. About ${this.where()} (diff, - removed / + added):\n\`\`\`diff\n${body}\n\`\`\`\n${q}`;
     this.act("Ask agent", async () => {
       const r = await hc(["send", to, text]);
       if (r.code !== 0) throw new Error((r.stderr || r.stdout).trim());
@@ -620,8 +678,8 @@ export class Review {
     }
     const key = anchorKey(a);
     const lastLine = a.kind === "-" ? a.old : a.new;
-    const here = this.threads.filter((th) => th.path === this.open && `${th.side}:${th.line}` === key);
-    const pending = this.drafts.filter((d) => d.anchor.path === this.open && anchorKey(d.anchor) === key);
+    const here = this.commit ? [] : this.threads.filter((th) => th.path === this.open && `${th.side}:${th.line}` === key);
+    const pending = this.commit ? [] : this.drafts.filter((d) => d.anchor.path === this.open && anchorKey(d.anchor) === key);
     const blocked = this.lineBlocked(), canPost = !blocked && !this.busy;
     return v_flex().flex_none().max_h(360).border_t(1).border_color(t.border).bg(t.surface)
       .child(h_flex().px(12).pt(8).gap(8).items_center()
@@ -665,6 +723,57 @@ export class Review {
             { primary: true, disabled: !canPost, tooltip: "Pending until you submit the review" }))));
   }
 
+  commitPicker(t) {
+    const selected = this.commits.find((c) => c.sha === this.commit);
+    const choices = [{ sha: null, title: `All commits · ${this.commits.length}` }, ...this.commits];
+    const panel = div().w(460).h(Math.min(340, choices.length * 32 + 8)).relative().rounded(8).bg(t.popover).border_1().border_color(t.border).shadow_md()
+      .child(v_flex().id("rv-commit-list").absolute().inset_0().overflow_y_scroll().p(4)
+        .children(choices.map((c) => h_flex().id(`rv-commit-${c.sha ?? "all"}`).h(32).flex_none().px(8).gap(8).items_center().rounded(5)
+          .when(this.commit === c.sha, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover)).cursor_pointer()
+          .on_click((_e, cx) => this.chooseCommit(c.sha, cx)).tooltip(c.title)
+          .when(Boolean(c.sha), (e) => e.child(div().flex_none().text_color(t.accent).child(c.sha.slice(0, 8))))
+          .child(div().flex_1().min_w(0).truncate().child(c.title)))))
+      .child(Scrollbar.vertical("rv-commit-list").absolute().inset_0());
+    return Popover.new("rv-commit-picker").open(Boolean(this.commitMenu))
+      .on_open_change((open, cx) => { this.commitMenu = open && !this.busy && !this.loading; cx.notify(); })
+      .trigger(div().id("rv-commit-trigger").h(26).max_w(400).px(8).flex().items_center().rounded(5).border_1().border_color(t.border).cursor_pointer()
+        .child(div().truncate().child(selected ? `${selected.sha.slice(0, 8)} · ${selected.title} ▾` : "All commits ▾")))
+      .content(panel);
+  }
+
+  fileList(t, draftFiles, threadFiles) {
+    const rows = this.fileMode === "tree" ? fileTree(this.files, this.collapsed)
+      : this.files.map((file) => ({ kind: "file", name: file.path, path: file.path, depth: 0, add: file.add, del: file.del, file }));
+    return v_flex().w(280).h_full().flex_none().min_h(0).border_r(1).border_color(t.border)
+      .child(h_flex().h(34).flex_none().px(8).gap(6).items_center()
+        .child(div().flex_1().text_size(11).text_color(t.dim).child(`${this.files.length} files`))
+        .children(["list", "tree"].map((mode) => this.button(t, `rv-files-${mode}`, mode === "list" ? "List" : "Tree", (cx) => {
+          this.fileMode = mode; setShared("redline.fileMode", mode); cx.notify();
+        }, { primary: this.fileMode === mode }))))
+      .child(div().flex_1().min_h(0).relative()
+        .child(v_flex().id("rv-files").absolute().inset_0().overflow_y_scroll().p(6).gap(1)
+          .children(rows.map((row) => {
+            const folder = row.kind === "folder";
+            const nd = !this.commit && draftFiles.get(row.path), nt = !this.commit && threadFiles.get(row.path);
+            return h_flex().id(`rv-${row.kind}-${row.path}`).h(26).flex_none().pl(8 + row.depth * 12).pr(8).gap(6).items_center().rounded(6).cursor_pointer()
+              .when(!folder && this.open === row.path, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => {
+                if (folder) { if (this.collapsed.has(row.path)) this.collapsed.delete(row.path); else this.collapsed.add(row.path); cx.notify(); }
+                else this.pick(row.path, cx);
+              }).tooltip(folder ? `${row.path} · ${row.count} changed files` : row.file.oldPath ? `${row.file.oldPath} → ${row.path}` : row.path)
+              .when(folder, (e) => e.child(div().flex_none().text_color(t.dim).child(row.closed ? "▸" : "▾")))
+              .child(div().flex_1().min_w(0).truncate().text_size(12).child(row.name))
+              .when(folder, (e) => e.child(div().text_size(10.5).text_color(t.dim).child(String(row.count))))
+              .when(Boolean(nd), (e) => e.child(div().text_size(10.5).text_color(t.accent).child(`●${nd}`)))
+              .when(Boolean(nt), (e) => e.child(div().text_size(10.5).text_color(t.muted).child(`◆${nt}`)))
+              .when(row.add > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`+${row.add}`)))
+              .when(row.del > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi1).child(`−${row.del}`)));
+          }))
+          .when(!this.files.length, (e) => e.child(div().p(8).text_size(12).text_color(t.dim)
+            .child(this.error ?? (this.loading || this.scopeLoading ? "Loading…" : "No changes in this diff")))))
+        .child(Scrollbar.vertical("rv-files").absolute().inset_0()));
+  }
+
   render() {
     const t = theme(), r = this.r, marks = this.marks();
     const add = this.files.reduce((n, f) => n + f.add, 0), del = this.files.reduce((n, f) => n + f.del, 0);
@@ -682,20 +791,7 @@ export class Review {
       .child(div().flex_none().text_size(11).text_color(t.ansi1).child(`−${del}`))
       .when(Boolean(r.url), (e) => e.child(this.button(t, "rv-web", "Open ↗", () => this.openUrl())));
 
-    const files = v_flex().id("rv-files").w(240).h_full().flex_none().min_h(0).overflow_y_scrollbar().p(6).gap(1).border_r(1).border_color(t.border)
-      .children(this.files.map((f) => {
-        const name = f.path.split("/").pop(), nd = draftFiles.get(f.path), nt = threadFiles.get(f.path);
-        return h_flex().id(`rv-f-${f.path}`).h(26).flex_none().px(8).gap(6).items_center().rounded(6).cursor_pointer()
-          .when(this.open === f.path, (e) => e.bg(t.selected)).hover((s) => s.bg(t.hover))
-          .on_click((_e, cx) => this.pick(f.path, cx)).tooltip(f.path)
-          .child(div().flex_1().min_w(0).truncate().text_size(12).child(name))
-          .when(Boolean(nd), (e) => e.child(div().text_size(10.5).text_color(t.accent).child(`●${nd}`)))
-          .when(Boolean(nt), (e) => e.child(div().text_size(10.5).text_color(t.muted).child(`◆${nt}`)))
-          .when(f.add > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi2).child(`+${f.add}`)))
-          .when(f.del > 0, (e) => e.child(div().text_size(10.5).text_color(t.ansi1).child(`−${f.del}`)));
-      }))
-      .when(!this.files.length, (e) => e.child(div().p(8).text_size(12).text_color(t.dim)
-        .child(this.error ?? (this.loading ? "Loading…" : "No changes against the target"))));
+    const files = this.fileList(t, draftFiles, threadFiles);
 
     const diff = v_flex().flex_1().h_full().min_w(0).min_h(0)
       .child(h_flex().h(28).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border).text_size(11.5).text_color(t.muted)
@@ -733,6 +829,10 @@ export class Review {
       .when(!this.r.number, (e) => e.child(h_flex().h(40).flex_none().px(12).gap(8).items_center().border_b(1).border_color(t.border).bg(t.chrome)
         .child(div().flex_1().text_size(11).text_color(t.dim).child(this.busy ? `${this.busy}…` : "Branch review: nothing is posted anywhere"))
         .child(this.aiButtons(t)).child(this.finishButton(t))))
+      .child(h_flex().h(36).flex_none().px(12).gap(10).items_center().border_b(1).border_color(t.border).text_size(11.5)
+        .child(this.commitPicker(t))
+        .child(div().flex_1().min_w(0).truncate().text_color(t.dim).child(this.scopeLoading ? "Loading diff…" : this.commit
+          ? "Single-commit diff · Switch to All commits for inline comments" : "Full branch diff · Commits listed oldest first")))
       .when(this.dirty > 0, (e) => e.child(div().px(14).py(3).text_size(11).text_color(t.blocked).bg(t.raised)
         .child(`${this.dirty} uncommitted change${this.dirty === 1 ? "" : "s"} in the worktree (not shown: the review is of commits)`)))
       .when(Boolean(this.error) && this.files.length > 0, (e) => e.child(div().px(14).py(3).text_size(11).text_color(t.ansi1).child(this.error)))
