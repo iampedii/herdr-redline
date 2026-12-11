@@ -34,7 +34,15 @@ export function tokens(text, lang) {
   let i = 0;
   while (i < text.length) {
     const c = text[i];
-    if (text.startsWith(line, i) || text.startsWith("/*", i)) { flush(); out.push({ text: text.slice(i), kind: "com" }); return out; }
+    if (text.startsWith(line, i)) { flush(); out.push({ text: text.slice(i), kind: "com" }); return out; }
+    if (text.startsWith("/*", i)) {
+      const close = text.indexOf("*/", i + 2);
+      const end = close === -1 ? text.length : close + 2;
+      flush();
+      out.push({ text: text.slice(i, end), kind: "com" });
+      i = end;
+      continue;
+    }
     if (c === '"' || c === "'" || c === "`") {
       let j = i + 1;
       while (j < text.length && text[j] !== c) j += text[j] === "\\" ? 2 : 1;
